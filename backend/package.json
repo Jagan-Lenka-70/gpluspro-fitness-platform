@@ -1,0 +1,32 @@
+{
+  "name": "gpluspro-fitness-backend",
+  "version": "1.0.0",
+  "description": "G+PRO Fitness Platform — horizontally scalable Node.js backend",
+  "type": "module",
+  "scripts": {
+    "start:core": "node core-service.js",
+    "start:gateway": "node gateway-service.js",
+    "start": "concurrently \"npm run start:core\" \"npm run start:gateway\"",
+    "dev:core": "node --watch core-service.js",
+    "dev:gateway": "node --watch gateway-service.js"
+  },
+  "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "ioredis": "^5.4.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.9.3",
+    "nodemailer": "^6.9.16",
+    "socket.io": "^4.8.1",
+    "uuid": "^11.0.3"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
