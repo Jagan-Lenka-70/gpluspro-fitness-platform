@@ -78,6 +78,25 @@ export default function LoginModal({ onAuthenticated }) {
     }
   };
 
+  const handleMaybeLaterbtn = () => {
+    const mockGuestToken = btoa(JSON.stringify({ 
+      userId: 'guest-' + Date.now(), 
+      email: 'guest@gpluspro.local', 
+      role: 'guest',
+      scopes: ['user:read']
+    }));
+    const mockUser = {
+      id: 'guest-' + Date.now(),
+      email: 'guest@gpluspro.local',
+      role: 'guest',
+      displayName: 'Guest User',
+      macroTargets: { protein: 150, carbs: 200, fats: 65 },
+      macroConsumed: { protein: 0, carbs: 0, fats: 0 },
+    };
+    setAuth(mockGuestToken, mockUser);
+    onAuthenticated(mockUser);
+  };
+
   const handleVerifyOTP = useCallback(async () => {
     const code = otp.join('');
     if (code.length !== 6) {
@@ -240,6 +259,14 @@ export default function LoginModal({ onAuthenticated }) {
                   </button>
                 )}
               </div>
+
+              <button
+                type="button"
+                onClick={handleMaybeLaterbtn}
+                className="w-full text-white/50 text-xs font-medium hover:text-white/70 transition-colors py-2"
+              >
+                Maybe Later
+              </button>
             </div>
           )}
 

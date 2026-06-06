@@ -49,11 +49,11 @@ const redisPub = createRedisClient('core-pub');
 await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/gpluspro_fitness');
 console.log('[core] MongoDB connected');
 
-/* ─── Nodemailer (Gmail SMTP) ────────────────────────────────────── */
+/* ─── Nodemailer (Gmail SMTP with TLS) ────────────────────────────── */
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
-  port: parseInt(process.env.SMTP_PORT || '587', 10),
-  secure: false,
+  port: parseInt(process.env.SMTP_PORT || '465', 10),
+  secure: true,
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
@@ -125,7 +125,15 @@ const app = express();
 
 const corsOptions = {
   origin: (origin, callback) => {
-    const allowed = [FRONTEND_URL, 'http://localhost:5173', 'http://127.0.0.1:5173'];
+    const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+    const allowed = [
+      frontendUrl,
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null,
+      process.env.CORS_ALLOWED_ORIGINS?.split(',').filter(Boolean) || [],
+    ].flat().filter(Boolean);
+    
     if (!origin || allowed.includes(origin)) {
       callback(null, true);
     } else {
@@ -193,23 +201,40 @@ function isPhone(value) {
 async function sendOTPEmail(email, otp) {
   if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
     console.warn('[otp] SMTP not configured — OTP logged to console:', otp);
+    console.log(`[otp] To: ${email} | Code: ${otp}`);
     return;
   }
-  await transporter.sendMail({
-    from: `"G+PRO Fitness" <${process.env.SMTP_USER}>`,
-    to: email,
-    subject: 'Your G+PRO Verification Code',
-    html: `
-      <div style="background:#0a0a0f;color:#fff;font-family:sans-serif;padding:40px;text-align:center;">
-        <h1 style="color:#00e5ff;margin:0 0 8px;">G+PRO FITNESS</h1>
-        <p style="color:#888;margin:0 0 24px;">Your verification code</p>
-        <div style="font-size:36px;letter-spacing:12px;font-weight:700;color:#fff;background:#1a1a24;padding:20px 40px;border-radius:12px;display:inline-block;">
-          ${otp}
+  try {
+    await transporter.sendMail({
+      from: `"G+PRO Fitness Platform" <${process.env.SMTP_USER}>`,
+      to: email,
+      subject: 'Your G+PRO Verification Code',
+      html: `
+        <div style="background:#0a0a0f;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:40px;text-align:center;border:1px solid rgba(0,229,255,0.1);border-radius:16px;">
+          <div style="margin-bottom:32px;">
+            <div style="display:inline-block;background:linear-gradient(135deg,#00e5ff 0%,#00d9e9 100%);padding:2px;border-radius:12px;margin-bottom:16px;">
+              <div style="background:#0a0a0f;padding:12px 24px;border-radius:10px;">
+                <span style="color:#00e5ff;font-weight:700;font-size:20px;letter-spacing:2px;">G+PRO</span>
+              </div>
+            </div>
+            <p style="color:#888;margin:0;font-size:13px;letter-spacing:1px;text-transform:uppercase;">FITNESS PLATFORM</p>
+          </div>
+          <p style="color:#ccc;margin:0 0 24px;font-size:14px;">Your Verification Code</p>
+          <div style="font-size:48px;letter-spacing:8px;font-weight:700;color:#00e5ff;background:rgba(0,229,255,0.08);padding:24px;border:1px solid rgba(0,229,255,0.2);border-radius:12px;display:inline-block;margin:24px 0;font-family:'Courier New',monospace;">
+            ${otp}
+          </div>
+          <div style="background:rgba(0,229,255,0.05);padding:16px;border-radius:8px;margin:24px 0;">
+            <p style="color:#666;margin:0;font-size:12px;">Valid for 5 minutes. Do not share this code with anyone.</p>
+          </div>
+          <p style="color:#444;margin:16px 0 0;font-size:11px;line-height:1.6;">If you didn't request this code, you can safely ignore this email.</p>
         </div>
-        <p style="color:#666;margin-top:24px;font-size:13px;">Expires in 5 minutes. Do not share this code.</p>
-      </div>
-    `,
-  });
+      `,
+    });
+    console.log(`[otp] Email sent successfully to ${email}`);
+  } catch (err) {
+    console.error(`[otp] Email send failed for ${email}:`, err.message);
+    console.log(`[otp] Fallback — OTP logged to console: ${otp}`);
+  }
 }
 
 /* ─── Auth Routes ────────────────────────────────────────────────── */

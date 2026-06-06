@@ -1,7 +1,10 @@
 import { io } from 'socket.io-client';
 import { getToken } from './auth.js';
 
-const GATEWAY_URL = import.meta.env.VITE_GATEWAY_URL || 'http://localhost:4001';
+const GATEWAY_URL = import.meta.env.VITE_GATEWAY_URL 
+  || (typeof window !== 'undefined' && window.location.hostname === 'localhost'
+    ? 'http://localhost:4001'
+    : `${window.location.protocol}//${window.location.hostname}:4001`);
 
 let socket = null;
 

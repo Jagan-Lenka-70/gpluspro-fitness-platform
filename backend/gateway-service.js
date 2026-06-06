@@ -40,7 +40,15 @@ const app = express();
 
 const corsOptions = {
   origin: (origin, callback) => {
-    const allowed = [FRONTEND_URL, 'http://localhost:5173', 'http://127.0.0.1:5173'];
+    const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+    const allowed = [
+      frontendUrl,
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null,
+      process.env.CORS_ALLOWED_ORIGINS?.split(',').filter(Boolean) || [],
+    ].flat().filter(Boolean);
+    
     if (!origin || allowed.includes(origin)) {
       callback(null, true);
     } else {
@@ -67,7 +75,16 @@ const httpServer = createServer(app);
 /* ─── Socket.io with Redis Adapter ───────────────────────────────── */
 const io = new Server(httpServer, {
   cors: {
-    origin: [FRONTEND_URL, 'http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin: (() => {
+      const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+      return [
+        frontendUrl,
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null,
+        ...(process.env.CORS_ALLOWED_ORIGINS?.split(',').filter(Boolean) || []),
+      ].filter(Boolean);
+    })(),
     methods: ['GET', 'POST'],
     credentials: true,
   },
