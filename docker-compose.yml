@@ -43,6 +43,8 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-local-dev-placeholder-change-me}
       FRONTEND_URL: http://localhost:5173
+      # Raise for load tests only: RATE_LIMIT_API_CAPACITY=100000 docker compose up -d core
+      RATE_LIMIT_API_CAPACITY: ${RATE_LIMIT_API_CAPACITY:-120}
     ports:
       - "4000:4000"
     depends_on:
