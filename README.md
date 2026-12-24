@@ -193,9 +193,9 @@ times mid-processing (restarting each time), drains, and asserts MongoDB
 holds exactly 200 documents with 200 unique `eventId`s. Summary JSON is
 printed and written to `results/crash-test-latest.json`. Refuses
 non-local Redis/Mongo targets without `--allow-remote`.
-**Status: script and unit tests are in place; live results are pending a
-run against the compose stack (no Docker/Redis/Mongo in the dev sandbox
-where this was written).**
+**Status: verified live (24 Dec 2026, local Docker + GitHub Actions live
+verification): 200 events + 10 duplicates, consumer SIGKILLed 10 times,
+0 lost / 0 duplicates.**
 
 ## Production Deployment
 
@@ -278,7 +278,7 @@ Profiles (`--profile mixed|high-frequency|all`, default `mixed`):
 | Profile | Workload | Batch | Write-op reduction | Round-trip reduction |
 |---|---|---|---|---|
 | `mixed` | 60% snapshots / 40% append-only logs, 20 users | 100 | 48% (measured live + fake) | 97% (1000 → 30 commands) |
-| `high-frequency` | 90% checklist/macros snapshots / 10% append-only, 20 users | 1000 | 88.2% (fake-counted; re-run `--live` to confirm) | 99.7% (1000 → 3 commands) |
+| `high-frequency` | 90% checklist/macros snapshots / 10% append-only, 20 users | 1000 | 88.2% (measured live MongoDB) | 99.7% (1000 → 3 commands) |
 
 ```powershell
 cd backend
@@ -339,10 +339,24 @@ room, not distinct-user behaviour.
 
 Claim wording: only quote a connection total that an aggregate result
 file actually shows, with generator count, gateway instance count, hold
-time and machine. E.g. if a run sustains it: "8,000 concurrent WebSocket
-connections sustained 30 s across 3 gateway instances (4 load-generator
-containers, local Docker), 0 disconnects" — not "7,500 per node" unless a
-single gateway instance sustains that alone.
+time and machine.
+
+### Measured results (24 Dec 2026, local Docker, 12-CPU/13 GB Windows laptop)
+
+Single instance each of core/gateway/consumer, local MongoDB/Redis:
+
+| Test | Result |
+|---|---|
+| Crash durability | 200 events + 10 duplicates, 10 consumer SIGKILLs, **0 lost / 0 duplicates** |
+| WebSocket connections | **8,000 sustained 30 s on 1 gateway** (4 generator containers), 0 disconnects/errors, connect p95 19 ms |
+| API latency (k6) | 100 VUs, authenticated reads + health, **p95 59 ms**, 0% failures, 7,562 iterations (rate limit raised for the test) |
+| Notification latency | Broadcast fan-out to 1,000 sockets sharing one coach identity, **p50 29 ms / p95 88 ms / p99 107 ms**, 29,000 samples |
+| Write reduction, mixed | 48% fewer write ops, 97% fewer MongoDB write round-trips (batch 100) |
+| Write reduction, high-frequency | 88.2% fewer write ops, 99.7% fewer round-trips (batch 1000; see trade-off above) |
+
+CI and the live-verification workflow (crash test + benchmark + full-stack
+smoke checks) run on every push / `verify/**` branch. Numbers above are
+local-environment measurements, quoted with their workload and setup.
 
 ### From results to resume
 
