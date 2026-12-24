@@ -2,7 +2,7 @@
 
 ![CI](https://github.com/Jagan-Lenka-70/gpluspro-fitness-platform/actions/workflows/ci.yml/badge.svg)
 
-Production-ready, horizontally scalable fitness platform with Cult.fit-inspired obsidian UI, real-time WebSocket clustering, and Redis write-through caching.
+Production-ready, horizontally scalable fitness platform with Cult.fit-inspired obsidian UI, real-time WebSocket gateway, Redis Streams write pipeline with idempotent consumer, and Prometheus/Grafana observability.
 
 > **Security note:** `.env` files were previously committed to this repository.
 > They have been removed from tracking, but any secret that was in them must be
@@ -16,18 +16,24 @@ Production-ready, horizontally scalable fitness platform with Cult.fit-inspired 
 │  React SPA  │◄─────────────────►│  core-service    │
 │  (Vite)     │                   │  :4000           │
 └──────┬──────┘                   └────────┬─────────┘
-       │                                   │
-       │ WebSocket                         │ Write buffer
-       ▼                                   ▼ (5s flush)
+       │                                   │ XADD events
+       │ WebSocket                         ▼
 ┌─────────────┐     Redis Adapter  ┌──────────────────┐
-│  gateway    │◄──────────────────►│  Redis Cluster   │
-│  :4001      │     Pub/Sub        │  (TLS rediss://) │
+│  gateway    │◄──────────────────►│  Redis           │
+│  :4001      │     Pub/Sub        │  cache + Streams │
 └─────────────┘                    └────────┬─────────┘
-                                            │
+                                            │ XREADGROUP
+                                            ▼
+                                   ┌──────────────────┐
+                                   │  consumer        │
+                                   │  batch/coalesce  │
+                                   └────────┬─────────┘
+                                            │ bulkWrite
                                             ▼
                                    ┌──────────────────┐
                                    │  MongoDB         │
                                    └──────────────────┘
+Prometheus scrapes core/gateway/consumer /metrics; Grafana dashboards on top.
 ```
 
 ## Quick Start
