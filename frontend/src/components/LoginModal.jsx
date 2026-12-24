@@ -78,6 +78,8 @@ export default function LoginModal({ onAuthenticated }) {
     }
   };
 
+  // Guest demo: local sample data only. The mock token is not a valid JWT,
+  // so the API rejects it; App.jsx also blocks writes for role 'guest'.
   const handleMaybeLaterbtn = () => {
     const mockGuestToken = btoa(JSON.stringify({ 
       userId: 'guest-' + Date.now(), 
@@ -89,7 +91,7 @@ export default function LoginModal({ onAuthenticated }) {
       id: 'guest-' + Date.now(),
       email: 'guest@gpluspro.local',
       role: 'guest',
-      displayName: 'Guest User',
+      displayName: 'Guest Demo (read-only)',
       macroTargets: { protein: 150, carbs: 200, fats: 65 },
       macroConsumed: { protein: 0, carbs: 0, fats: 0 },
     };
@@ -265,7 +267,7 @@ export default function LoginModal({ onAuthenticated }) {
                 onClick={handleMaybeLaterbtn}
                 className="w-full text-white/50 text-xs font-medium hover:text-white/70 transition-colors py-2"
               >
-                Maybe Later
+                View Demo (read-only)
               </button>
             </div>
           )}

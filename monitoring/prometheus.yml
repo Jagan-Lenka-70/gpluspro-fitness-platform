@@ -1,0 +1,18 @@
+# Scrapes /metrics on core, gateway and consumer (Phase 4, prom-client).
+# /metrics is internal-only: Prometheus reaches it over the compose network.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: gpluspro-core
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["core:4000"]
+  - job_name: gpluspro-gateway
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["gateway:4001"]
+  - job_name: gpluspro-consumer
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["consumer:9100"]

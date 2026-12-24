@@ -1,0 +1,26 @@
+# Multi-container socket load generators.
+# Usage (PowerShell, repo root):
+#   docker compose -f docker-compose.yml -f docker-compose.load.yml up --build -d
+#   docker compose -f docker-compose.yml -f docker-compose.load.yml --profile load up --build --scale loadgen=4 loadgen
+# TOKEN comes from .env.load (gitignored, never commit, never paste in chat).
+services:
+  loadgen:
+    build: ./load
+    profiles: ["load"]
+    env_file:
+      - .env.load
+    environment:
+      GATEWAY_URL: http://gateway:4001
+      CONNECTIONS: "${LOADGEN_CONNECTIONS:-2000}"
+      RAMP_MS: "${LOADGEN_RAMP_MS:-20000}"
+      HOLD_MS: "${LOADGEN_HOLD_MS:-30000}"
+      NOTIFY: "${LOADGEN_NOTIFY:-0}"
+      RESULT_FILE: /app/results/socket-load-gen-{hostname}.json
+    volumes:
+      - ./results:/app/results
+    depends_on:
+      - gateway
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535

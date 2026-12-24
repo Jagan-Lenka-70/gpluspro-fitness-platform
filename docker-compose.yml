@@ -1,0 +1,141 @@
+# Local full-stack run:  docker compose up --build
+# Frontend http://localhost:5173 · Core http://localhost:4000/health
+# Gateway  http://localhost:4001/health · Prometheus http://localhost:9090
+# Grafana  http://localhost:3001 (admin/admin, local only)
+#
+# WARNING: JWT_SECRET below is a local placeholder. Set a real secret via a
+# root .env file or your deployment platform; never commit real secrets.
+services:
+  mongo:
+    image: mongo:7
+    # Localhost-only so host scripts (crash test, benchmark) can connect;
+    # not exposed beyond this machine.
+    ports:
+      - "127.0.0.1:27018:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  core:
+    build: ./backend
+    command: ["node", "core-service.js"]
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      MONGODB_URI: mongodb://mongo:27017/gpluspro_fitness
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-local-dev-placeholder-change-me}
+      FRONTEND_URL: http://localhost:5173
+    ports:
+      - "4000:4000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  gateway:
+    build: ./backend
+    command: ["node", "gateway-service.js"]
+    environment:
+      NODE_ENV: production
+      GATEWAY_PORT: "4001"
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-local-dev-placeholder-change-me}
+      FRONTEND_URL: http://localhost:5173
+    ports:
+      - "4001:4001"
+    depends_on:
+      redis:
+        condition: service_healthy
+      core:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4001/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  consumer:
+    build: ./backend
+    command: ["node", "consumer-service.js"]
+    environment:
+      NODE_ENV: production
+      MONGODB_URI: mongodb://mongo:27017/gpluspro_fitness
+      REDIS_URL: redis://redis:6379
+      STREAM_NAME: gpluspro:metric-events
+      STREAM_GROUP: gpluspro-consumers
+      METRICS_PORT: "9100"
+    ports:
+      - "9100:9100"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:4000
+        VITE_GATEWAY_URL: http://localhost:4001
+    ports:
+      - "5173:80"
+    depends_on:
+      - core
+      - gateway
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - core
+      - gateway
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  mongo-data:
+  redis-data:
+  grafana-data:
