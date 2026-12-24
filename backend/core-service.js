@@ -1,6 +1,7 @@
 /**
  * G+PRO Fitness Platform — Core REST Service
- * JWT auth, Nodemailer OTP, Redis write-through cache, MongoDB batch flush.
+ * JWT auth, Nodemailer OTP, Redis cache, Redis Streams write pipeline
+ * (consumer-service applies events to MongoDB idempotently; Phase 3).
  */
 import 'dotenv/config';
 import express from 'express';
@@ -12,17 +13,26 @@ import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
 import {
   User,
+  CoachClient,
   DailyRoutine,
   ClientMetric,
   ScheduledEvent,
-  WriteBuffer,
 } from './models.js';
+import { publishEvent, streamConfigFromEnv } from './streams.js';
+import { createRateLimiter } from './rate-limit.js';
+import { createMetrics } from './metrics.js';
+import {
+  safeEqual,
+  resolveRegistrationRole,
+  canCoachAccessClient,
+  canTransitionLog,
+  initialLogStatus,
+} from './authz.js';
 
 const PORT = parseInt(process.env.PORT || '4000', 10);
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-production';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
 const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:5173';
-const FLUSH_INTERVAL = parseInt(process.env.CACHE_FLUSH_INTERVAL_MS || '5000', 10);
 const OTP_TTL_SECONDS = 300;
 
 /* ─── Redis Client (TLS-aware) ───────────────────────────────────── */
@@ -42,8 +52,38 @@ function createRedisClient(label = 'redis') {
   return client;
 }
 
+const metrics = createMetrics('core');
 const redis = createRedisClient('core-redis');
 const redisPub = createRedisClient('core-pub');
+
+/* ─── Rate Limiters (Phase 2, Redis token bucket) ──────────────────
+ * Auth/OTP: strict, fail-closed, keyed by IP + identifier so one target
+ * account cannot be OTP-bombed from rotating IPs as easily.
+ * General API: moderate burst, fail-open, keyed by user id once the
+ * authenticate middleware has run, else IP. */
+const envInt = (name, fallback) => {
+  const v = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+};
+
+const authRateLimit = createRateLimiter({
+  redis,
+  capacity: envInt('RATE_LIMIT_AUTH_CAPACITY', 5),
+  windowMs: envInt('RATE_LIMIT_AUTH_WINDOW_MS', 5 * 60 * 1000),
+  keyPrefix: 'rl:auth',
+  failOpen: false,
+  keyGenerator: (req) => `ip:${req.ip || 'unknown'}:${String(req.body?.identifier || '').toLowerCase()}`,
+  onRejected: () => metrics.rateLimitRejected('auth'),
+});
+
+const apiRateLimit = createRateLimiter({
+  redis,
+  capacity: envInt('RATE_LIMIT_API_CAPACITY', 120),
+  windowMs: envInt('RATE_LIMIT_API_WINDOW_MS', 60 * 1000),
+  keyPrefix: 'rl:api',
+  failOpen: true,
+  onRejected: () => metrics.rateLimitRejected('api'),
+});
 
 /* ─── MongoDB ────────────────────────────────────────────────────── */
 await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/gpluspro_fitness');
@@ -60,68 +100,35 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-/* ─── Write-Through Cache Buffer ─────────────────────────────────── */
-const writeBuffer = new Map();
+/* ─── Streams Write Pipeline (Phase 3) ─────────────────────────────
+ * Writes are published to Redis Streams and applied to MongoDB by
+ * consumer-service (at-least-once + eventId idempotency). If Redis is
+ * unavailable we return 503 rather than silently buffering in memory —
+ * the old buffer lost writes on crash while claiming success. */
+const streamCfg = streamConfigFromEnv();
 
-function bufferWrite(key, entry) {
-  const existing = writeBuffer.get(key);
-  if (existing) {
-    writeBuffer.set(key, { ...existing, ...entry, payload: { ...existing.payload, ...entry.payload } });
-  } else {
-    writeBuffer.set(key, entry);
+async function publishWrite(req, res, type, payload) {
+  try {
+    const event = await publishEvent(redis, {
+      stream: streamCfg.stream,
+      type,
+      payload,
+      idempotencyKey: req.headers['idempotency-key'],
+    });
+    metrics.streamEvent('publish', type);
+    return event;
+  } catch (err) {
+    console.error(`[streams] publish failed type=${type}:`, err.message);
+    res.status(503).json({ error: 'Write pipeline unavailable, please retry' });
+    return null;
   }
 }
 
-async function flushWriteBuffer() {
-  if (writeBuffer.size === 0) return;
-
-  const batch = Array.from(writeBuffer.entries());
-  writeBuffer.clear();
-
-  const ops = batch.map(async ([key, entry]) => {
-    try {
-      const { collection, operation, payload, userId } = entry;
-
-      if (collection === 'dailyRoutine') {
-        await DailyRoutine.findOneAndUpdate(
-          { userId: payload.userId, date: payload.date },
-          { $set: payload },
-          { upsert: true, new: true }
-        );
-      } else if (collection === 'userMacros') {
-        await User.findByIdAndUpdate(payload.userId, {
-          $set: { macroConsumed: payload.macroConsumed },
-        });
-      } else if (collection === 'clientMetric') {
-        await ClientMetric.create(payload);
-      } else if (collection === 'scheduledEvent') {
-        await ScheduledEvent.findOneAndUpdate(
-          { userId: payload.userId, eventType: payload.eventType },
-          { $set: payload },
-          { upsert: true, new: true }
-        );
-      }
-
-      await WriteBuffer.create({
-        userId,
-        collection,
-        operation,
-        payload,
-      });
-    } catch (err) {
-      console.error(`[flush] Failed key=${key}:`, err.message);
-      writeBuffer.set(key, entry);
-    }
-  });
-
-  await Promise.allSettled(ops);
-  console.log(`[flush] Processed ${batch.length} buffered writes`);
-}
-
-setInterval(flushWriteBuffer, FLUSH_INTERVAL);
-
 /* ─── Express App ──────────────────────────────────────────────────── */
 const app = express();
+// Behind Railway/Vercel proxies req.ip must come from X-Forwarded-For,
+// otherwise every rate-limit bucket collapses into the proxy's IP.
+app.set('trust proxy', 1);
 
 const corsOptions = {
   origin: (origin, callback) => {
@@ -142,11 +149,14 @@ const corsOptions = {
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
 };
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: '1mb' }));
+app.use(metrics.httpMiddleware);
+// Internal Prometheus scrape only — do not expose publicly in production.
+app.get('/metrics', metrics.metricsHandler());
 
 /* ─── Health Check ───────────────────────────────────────────────── */
 app.get('/health', async (_req, res) => {
@@ -156,7 +166,7 @@ app.get('/health', async (_req, res) => {
     timestamp: new Date().toISOString(),
     mongodb: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
     redis: redis.status === 'ready' ? 'connected' : redis.status,
-    bufferedWrites: writeBuffer.size,
+    stream: streamCfg.stream,
   };
   res.status(health.mongodb === 'connected' ? 200 : 503).json(health);
 });
@@ -238,7 +248,7 @@ async function sendOTPEmail(email, otp) {
 }
 
 /* ─── Auth Routes ────────────────────────────────────────────────── */
-app.post('/api/auth/send-otp', async (req, res) => {
+app.post('/api/auth/send-otp', authRateLimit, async (req, res) => {
   try {
     const { identifier } = req.body;
     if (!identifier || (!isEmail(identifier) && !isPhone(identifier))) {
@@ -268,9 +278,9 @@ app.post('/api/auth/send-otp', async (req, res) => {
   }
 });
 
-app.post('/api/auth/verify-otp', async (req, res) => {
+app.post('/api/auth/verify-otp', authRateLimit, async (req, res) => {
   try {
-    const { sessionId, otp, identifier } = req.body;
+    const { sessionId, otp, identifier, coachInviteCode } = req.body;
     if (!sessionId || !otp) {
       return res.status(400).json({ error: 'Session ID and OTP required' });
     }
@@ -307,7 +317,8 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         email: isEmailId ? resolvedIdentifier.toLowerCase() : `${resolvedIdentifier.replace(/\D/g, '')}@gpluspro.local`,
         phone: isEmailId ? undefined : resolvedIdentifier,
         displayName: isEmailId ? resolvedIdentifier.split('@')[0] : resolvedIdentifier,
-        role: resolvedIdentifier.toLowerCase().includes('coach') ? 'coach' : 'user',
+        // Role never derives from the identifier; coach needs the server invite code.
+        role: resolveRegistrationRole({ coachInviteCode, expectedInviteCode: process.env.COACH_INVITE_CODE }),
       });
     }
 
@@ -341,18 +352,19 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 });
 
 /* ─── User Dashboard Routes ────────────────────────────────────────── */
-app.get('/api/user/profile', authenticate, async (req, res) => {
+app.get('/api/user/profile', authenticate, apiRateLimit, async (req, res) => {
   const user = await User.findById(req.user.userId).select('-__v');
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json(user);
 });
 
-app.get('/api/user/routine/:date', authenticate, async (req, res) => {
+app.get('/api/user/routine/:date', authenticate, apiRateLimit, async (req, res) => {
   const { date } = req.params;
   const cacheKey = `routine:${req.user.userId}:${date}`;
   const cached = await redis.get(cacheKey);
 
-  if (cached) return res.json(JSON.parse(cached));
+  if (cached) { metrics.cacheHit('routine'); return res.json(JSON.parse(cached)); }
+  metrics.cacheMiss('routine');
 
   let routine = await DailyRoutine.findOne({ userId: req.user.userId, date });
   if (!routine) {
@@ -368,7 +380,7 @@ app.get('/api/user/routine/:date', authenticate, async (req, res) => {
   res.json(routine);
 });
 
-app.patch('/api/user/routine/:date', authenticate, requireRole('user', 'coach'), async (req, res) => {
+app.patch('/api/user/routine/:date', authenticate, apiRateLimit, requireRole('user', 'coach'), async (req, res) => {
   const { date } = req.params;
   const { items, progressPercent } = req.body;
   const cacheKey = `routine:${req.user.userId}:${date}`;
@@ -380,38 +392,27 @@ app.patch('/api/user/routine/:date', authenticate, requireRole('user', 'coach'),
     progressPercent,
   };
 
+  const event = await publishWrite(req, res, 'routine.updated', payload);
+  if (!event) return;
   await redis.setex(cacheKey, 3600, JSON.stringify(payload));
-
-  bufferWrite(`routine:${req.user.userId}:${date}`, {
-    collection: 'dailyRoutine',
-    operation: 'upsert',
-    userId: req.user.userId,
-    payload,
-  });
-
-  res.json({ success: true, cached: true });
+  res.status(202).json({ success: true, cached: true, queued: true, eventId: event.eventId });
 });
 
-app.patch('/api/user/macros', authenticate, async (req, res) => {
+app.patch('/api/user/macros', authenticate, apiRateLimit, async (req, res) => {
   const { macroConsumed } = req.body;
   const cacheKey = `macros:${req.user.userId}`;
 
+  const event = await publishWrite(req, res, 'macros.updated', { userId: req.user.userId, macroConsumed });
+  if (!event) return;
   await redis.setex(cacheKey, 3600, JSON.stringify(macroConsumed));
-
-  bufferWrite(`macros:${req.user.userId}`, {
-    collection: 'userMacros',
-    operation: 'update',
-    userId: req.user.userId,
-    payload: { userId: req.user.userId, macroConsumed },
-  });
-
-  res.json({ success: true, macroConsumed });
+  res.status(202).json({ success: true, queued: true, eventId: event.eventId, macroConsumed });
 });
 
-app.get('/api/user/events', authenticate, async (req, res) => {
+app.get('/api/user/events', authenticate, apiRateLimit, async (req, res) => {
   const cacheKey = `events:${req.user.userId}`;
   const cached = await redis.get(cacheKey);
-  if (cached) return res.json(JSON.parse(cached));
+  if (cached) { metrics.cacheHit('events'); return res.json(JSON.parse(cached)); }
+  metrics.cacheMiss('events');
 
   const events = await ScheduledEvent.find({ userId: req.user.userId, enabled: true });
   const defaultEvents = getDefaultScheduledEvents(req.user.userId);
@@ -421,13 +422,105 @@ app.get('/api/user/events', authenticate, async (req, res) => {
   res.json(merged);
 });
 
-/* ─── Coach Routes ─────────────────────────────────────────────────── */
-app.get('/api/coach/clients', authenticate, requireRole('coach'), async (req, res) => {
-  const clients = await User.find({ role: 'user' }).select('displayName email macroTargets macroConsumed updatedAt');
+/* ─── Coach Assignment + Verified Logs (Phase 2) ───────────────────
+ * Every coach action on a client requires an ACTIVE CoachClient
+ * assignment; role alone is never enough. This closes the old hole
+ * where any coach could list/log/notify every user in the system. */
+
+async function findActiveAssignment(coachId, clientId) {
+  if (!mongoose.isValidObjectId(clientId)) return null;
+  return CoachClient.findOne({ coachId, clientId, status: 'active' });
+}
+
+/** 403 unless this coach has an active assignment with :clientId/body client. */
+async function requireAssignedClient(req, res, next) {
+  const clientId = req.params.clientId || req.body?.clientId;
+  if (!clientId) return res.status(400).json({ error: 'clientId required' });
+  const assignment = await findActiveAssignment(req.user.userId, clientId);
+  if (!canCoachAccessClient(assignment, req.user.userId, clientId)) {
+    return res.status(403).json({ error: 'Client is not assigned to this coach' });
+  }
+  req.assignment = assignment;
+  return next();
+}
+
+// Coach invites a client by email/phone. Client must already be registered.
+app.post('/api/coach/invite', authenticate, apiRateLimit, requireRole('coach'), async (req, res) => {
+  const { identifier } = req.body || {};
+  if (!identifier) return res.status(400).json({ error: 'Client email or phone required' });
+  const client = await User.findOne(
+    isEmail(identifier) ? { email: identifier.toLowerCase() } : { phone: identifier },
+  );
+  if (!client) return res.status(404).json({ error: 'Client not found; ask them to register first' });
+  if (String(client._id) === String(req.user.userId)) {
+    return res.status(400).json({ error: 'A coach cannot invite themselves' });
+  }
+  const existing = await CoachClient.findOne({ coachId: req.user.userId, clientId: client._id });
+  if (existing?.status === 'active') return res.status(409).json({ error: 'Client already assigned' });
+  if (existing?.status === 'invited') return res.status(409).json({ error: 'Invite already pending' });
+  // Re-invite after an ended assignment reuses the unique pair document.
+  const assignment = existing
+    ? await CoachClient.findByIdAndUpdate(existing._id,
+        { $set: { status: 'invited', invitedAt: new Date(), respondedAt: null, endedAt: null } },
+        { new: true })
+    : await CoachClient.create({ coachId: req.user.userId, clientId: client._id, status: 'invited' });
+  await redisPub.publish('gpluspro:alarms', JSON.stringify({
+    userId: client._id, eventType: 'custom',
+    label: 'A coach invited you to connect on G+PRO',
+    timestamp: new Date().toISOString(), source: 'coach-invite',
+  }));
+  return res.status(201).json({ success: true, assignment });
+});
+
+// Client lists invites addressed to them.
+app.get('/api/user/coach-invites', authenticate, apiRateLimit, async (req, res) => {
+  const invites = await CoachClient.find({ clientId: req.user.userId, status: 'invited' })
+    .populate('coachId', 'displayName email');
+  res.json(invites);
+});
+
+// Client accepts/declines an invite. Only the invited client may respond.
+app.post('/api/user/coach-invites/:assignmentId/respond', authenticate, apiRateLimit, async (req, res) => {
+  const { accept } = req.body || {};
+  if (typeof accept !== 'boolean') return res.status(400).json({ error: 'accept (boolean) required' });
+  const assignment = await CoachClient.findOne({
+    _id: req.params.assignmentId, clientId: req.user.userId, status: 'invited',
+  });
+  if (!assignment) return res.status(404).json({ error: 'Pending invite not found' });
+  assignment.status = accept ? 'active' : 'ended';
+  assignment.respondedAt = new Date();
+  if (!accept) assignment.endedAt = new Date();
+  await assignment.save();
+  return res.json({ success: true, assignment });
+});
+
+// Client sees their active coach (or null).
+app.get('/api/user/coach', authenticate, apiRateLimit, async (req, res) => {
+  const assignment = await CoachClient.findOne({ clientId: req.user.userId, status: 'active' })
+    .populate('coachId', 'displayName email');
+  res.json(assignment ? { coach: assignment.coachId, assignmentId: assignment._id } : { coach: null });
+});
+
+// Coach lists ONLY assigned active clients (same response shape as before).
+app.get('/api/coach/clients', authenticate, apiRateLimit, requireRole('coach'), async (req, res) => {
+  const assignments = await CoachClient.find({ coachId: req.user.userId, status: 'active' })
+    .select('clientId');
+  const clients = await User.find({ _id: { $in: assignments.map((a) => a.clientId) } })
+    .select('displayName email macroTargets macroConsumed updatedAt');
   res.json(clients);
 });
 
-app.post('/api/coach/metrics', authenticate, requireRole('coach'), async (req, res) => {
+// Coach ends an assignment.
+app.post('/api/coach/clients/:clientId/end', authenticate, apiRateLimit, requireRole('coach'), requireAssignedClient, async (req, res) => {
+  req.assignment.status = 'ended';
+  req.assignment.endedAt = new Date();
+  await req.assignment.save();
+  res.json({ success: true });
+});
+
+/* Metric logs: coach-entered (assigned client) start verified;
+ * user-submitted start pending and enter charts only after review. */
+app.post('/api/coach/metrics', authenticate, apiRateLimit, requireRole('coach'), requireAssignedClient, async (req, res) => {
   const { clientId, metricType, value, notes } = req.body;
   const payload = {
     coachId: req.user.userId,
@@ -435,15 +528,14 @@ app.post('/api/coach/metrics', authenticate, requireRole('coach'), async (req, r
     metricType,
     value,
     notes,
-    loggedAt: new Date(),
+    status: initialLogStatus('coach'),
+    submittedBy: req.user.userId,
+    verifiedBy: req.user.userId,
+    verifiedAt: new Date().toISOString(),
+    loggedAt: new Date().toISOString(),
   };
-
-  bufferWrite(`metric:${uuidv4()}`, {
-    collection: 'clientMetric',
-    operation: 'insert',
-    userId: req.user.userId,
-    payload,
-  });
+  const event = await publishWrite(req, res, 'metric.created', payload);
+  if (!event) return;
 
   await redisPub.publish('gpluspro:coach:notification', JSON.stringify({
     type: 'metric_logged',
@@ -454,10 +546,81 @@ app.post('/api/coach/metrics', authenticate, requireRole('coach'), async (req, r
     timestamp: new Date().toISOString(),
   }));
 
-  res.json({ success: true, queued: true });
+  // 202 + queued/eventId: persisted asynchronously by the consumer;
+  // metric echoes the accepted payload for frontend compatibility.
+  res.status(202).json({ success: true, queued: true, eventId: event.eventId, metric: { ...payload, eventId: event.eventId } });
 });
 
-app.post('/api/coach/notify', authenticate, requireRole('coach'), async (req, res) => {
+// User submits their own log; it stays pending until coach review.
+app.post('/api/user/metrics', authenticate, apiRateLimit, async (req, res) => {
+  const { metricType, value, notes } = req.body || {};
+  if (!metricType) return res.status(400).json({ error: 'metricType required' });
+  const assignment = await CoachClient.findOne({ clientId: req.user.userId, status: 'active' });
+  const payload = {
+    coachId: assignment?.coachId,
+    clientId: req.user.userId,
+    metricType,
+    value,
+    notes,
+    status: initialLogStatus(req.user.role),
+    submittedBy: req.user.userId,
+    loggedAt: new Date().toISOString(),
+  };
+  const event = await publishWrite(req, res, 'metric.created', payload);
+  if (!event) return;
+  return res.status(202).json({ success: true, queued: true, eventId: event.eventId, metric: { ...payload, eventId: event.eventId } });
+});
+
+// Chart data: verified logs only by default. The owner may pass
+// ?includePending=true to preview their own unreviewed entries.
+// Legacy rows with no status count as verified (pre-Phase-2 history).
+app.get('/api/user/metrics', authenticate, apiRateLimit, async (req, res) => {
+  const includePending = req.query.includePending === 'true';
+  const statusFilter = includePending
+    ? { status: { $in: ['verified', 'pending'] } }
+    : { $or: [{ status: 'verified' }, { status: { $exists: false } }] };
+  const metrics = await ClientMetric.find({ clientId: req.user.userId, ...statusFilter })
+    .sort({ loggedAt: -1 })
+    .limit(200);
+  res.json(metrics);
+});
+
+// Coach review queue: pending logs from assigned active clients only.
+app.get('/api/coach/review-queue', authenticate, apiRateLimit, requireRole('coach'), async (req, res) => {
+  const assignments = await CoachClient.find({ coachId: req.user.userId, status: 'active' })
+    .select('clientId');
+  const pending = await ClientMetric.find({
+    clientId: { $in: assignments.map((a) => a.clientId) },
+    status: 'pending',
+  }).sort({ loggedAt: 1 }).limit(200);
+  res.json(pending);
+});
+
+// Verify/reject one pending log; assignment to that client is required.
+async function decideMetric(req, res, decision) {
+  const metric = await ClientMetric.findById(req.params.metricId);
+  if (!metric) return res.status(404).json({ error: 'Metric log not found' });
+  const assignment = await findActiveAssignment(req.user.userId, metric.clientId);
+  if (!canCoachAccessClient(assignment, req.user.userId, metric.clientId)) {
+    return res.status(403).json({ error: 'Client is not assigned to this coach' });
+  }
+  if (!canTransitionLog(metric.status, decision)) {
+    return res.status(409).json({ error: `Log is already ${metric.status}` });
+  }
+  metric.status = decision;
+  metric.verifiedBy = req.user.userId;
+  metric.verifiedAt = new Date();
+  if (decision === 'rejected') metric.rejectionReason = String(req.body?.reason || '');
+  await metric.save();
+  return res.json({ success: true, metric });
+}
+
+app.post('/api/coach/metrics/:metricId/verify', authenticate, apiRateLimit, requireRole('coach'),
+  (req, res) => decideMetric(req, res, 'verified'));
+app.post('/api/coach/metrics/:metricId/reject', authenticate, apiRateLimit, requireRole('coach'),
+  (req, res) => decideMetric(req, res, 'rejected'));
+
+app.post('/api/coach/notify', authenticate, apiRateLimit, requireRole('coach'), requireAssignedClient, async (req, res) => {
   const { clientId, message, eventType } = req.body;
 
   await redisPub.publish('gpluspro:alarms', JSON.stringify({
@@ -471,11 +634,34 @@ app.post('/api/coach/notify', authenticate, requireRole('coach'), async (req, re
   res.json({ success: true, broadcast: true });
 });
 
-app.patch('/api/coach/client/:clientId/macros', authenticate, requireRole('coach'), async (req, res) => {
+app.patch('/api/coach/client/:clientId/macros', authenticate, apiRateLimit, requireRole('coach'), requireAssignedClient, async (req, res) => {
   const { macroTargets } = req.body;
   await User.findByIdAndUpdate(req.params.clientId, { $set: { macroTargets } });
   await redis.del(`macros:${req.params.clientId}`);
   res.json({ success: true });
+});
+
+/* Admin promotion: the only path to coach besides COACH_INVITE_CODE at
+ * registration. Disabled entirely unless ADMIN_SECRET is configured.
+ * Also used to demote legacy self-assigned coaches (role: 'user'). */
+app.post('/api/admin/set-role', async (req, res) => {
+  if (!process.env.ADMIN_SECRET) {
+    return res.status(503).json({ error: 'Admin endpoint disabled (ADMIN_SECRET not set)' });
+  }
+  if (!safeEqual(req.headers['x-admin-secret'], process.env.ADMIN_SECRET)) {
+    return res.status(403).json({ error: 'Invalid admin secret' });
+  }
+  const { identifier, role } = req.body || {};
+  if (!identifier || !['user', 'coach'].includes(role)) {
+    return res.status(400).json({ error: 'identifier and role (user|coach) required' });
+  }
+  const user = await User.findOneAndUpdate(
+    isEmail(identifier) ? { email: identifier.toLowerCase() } : { phone: identifier },
+    { $set: { role } },
+    { new: true },
+  ).select('email role displayName');
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  return res.json({ success: true, user });
 });
 
 /* ─── Default Data Helpers ───────────────────────────────────────── */

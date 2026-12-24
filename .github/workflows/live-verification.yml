@@ -1,0 +1,92 @@
+name: Live verification
+
+# Runs the checks that need real Docker/Redis/MongoDB, so they can be
+# verified from GitHub's cloud machines (e.g. when only an iPad is at hand):
+#   1. Redis Streams crash test: 200 events + duplicates, consumer SIGKILLed
+#      10 times, asserts 0 lost / 0 duplicates.
+#   2. Write-reduction benchmark against live MongoDB.
+#   3. Full compose stack health + /metrics smoke checks.
+# Results JSON is uploaded as the "live-verification-results" artifact.
+# Note: numbers from GitHub-hosted runners describe that environment;
+# quote them with the environment, per the README results rule.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "verify/**"
+
+jobs:
+  live-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Start MongoDB and Redis
+        run: docker compose up -d mongo redis
+      - name: Wait for MongoDB and Redis to be healthy
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose exec -T redis redis-cli ping | grep -q PONG \
+               && docker compose exec -T mongo mongosh --quiet --eval "db.adminCommand('ping').ok" | grep -q 1; then
+              echo "mongo and redis are up"; exit 0
+            fi
+            sleep 2
+          done
+          echo "mongo/redis did not become healthy" >&2; exit 1
+
+      - name: Crash test (0 lost, 0 duplicates across 10 consumer kills)
+        working-directory: backend
+        run: npm run crash-test -- --events 200 --kills 10 --cleanup
+
+      - name: Write-reduction benchmark (live MongoDB)
+        working-directory: backend
+        run: npm run write-benchmark -- --events 1000 --batch-size 100 --live
+
+      - name: Start full stack
+        run: docker compose up --build -d core gateway consumer frontend prometheus grafana
+      - name: Health and metrics smoke checks
+        run: |
+          check() { # name url
+            for i in $(seq 1 30); do
+              if curl -fsS "$2" > /tmp/check.out 2>/dev/null; then
+                echo "OK  $1  $2"; return 0
+              fi
+              sleep 2
+            done
+            echo "FAIL $1 $2" >&2; return 1
+          }
+          check "core health"    http://localhost:4000/health
+          check "gateway health" http://localhost:4001/health
+          check "core metrics"   http://localhost:4000/metrics
+          grep -q "http_request" /tmp/check.out || { echo "core /metrics missing http series" >&2; exit 1; }
+          check "gateway metrics"  http://localhost:4001/metrics
+          check "consumer metrics" http://localhost:9100/metrics
+          check "frontend"         http://localhost:5173/
+          check "prometheus"       http://localhost:9090/-/healthy
+          check "grafana"          http://localhost:3001/api/health
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-verification-results
+          path: results/*.json
+          if-no-files-found: warn
+
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose ps -a; docker compose logs --tail=200
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

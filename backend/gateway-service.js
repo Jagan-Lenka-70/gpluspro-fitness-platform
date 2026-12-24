@@ -10,6 +10,7 @@ import { createAdapter } from '@socket.io/redis-adapter';
 import Redis from 'ioredis';
 import jwt from 'jsonwebtoken';
 import cors from 'cors';
+import { createMetrics } from './metrics.js';
 
 const GATEWAY_PORT = parseInt(process.env.GATEWAY_PORT || '4001', 10);
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-production';
@@ -31,6 +32,7 @@ function createRedisClient(label) {
   return client;
 }
 
+const metrics = createMetrics('gateway');
 const pubClient = createRedisClient('pub');
 const subClient = pubClient.duplicate();
 const alarmSubClient = createRedisClient('alarm-sub');
@@ -59,6 +61,9 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+app.use(metrics.httpMiddleware);
+// Internal Prometheus scrape only — do not expose publicly in production.
+app.get('/metrics', metrics.metricsHandler());
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -121,6 +126,7 @@ const clusterStats = { connections: 0, nodeId: process.env.NODE_ID || `node-${pr
 
 io.on('connection', (socket) => {
   clusterStats.connections += 1;
+  metrics.setSocketConnections(clusterStats.connections);
 
   socket.join(`user:${socket.userId}`);
   if (socket.userRole === 'coach') {
@@ -175,6 +181,7 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     clusterStats.connections -= 1;
+    metrics.setSocketConnections(clusterStats.connections);
   });
 });
 
@@ -184,6 +191,11 @@ alarmSubClient.subscribe('gpluspro:alarms', 'gpluspro:coach:notification');
 alarmSubClient.on('message', (channel, message) => {
   try {
     const payload = JSON.parse(message);
+    // Notification latency: publish timestamp (core sets it) -> socket emit.
+    const sentAt = Date.parse(payload.timestamp || payload.sentAt || '');
+    if (Number.isFinite(sentAt)) {
+      metrics.observeNotification(channel, (Date.now() - sentAt) / 1000);
+    }
 
     if (channel === 'gpluspro:alarms') {
       if (payload.broadcast) {

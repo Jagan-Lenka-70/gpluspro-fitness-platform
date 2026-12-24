@@ -1,14 +1,20 @@
 {
   "name": "gpluspro-fitness-backend",
   "version": "1.0.0",
-  "description": "G+PRO Fitness Platform — horizontally scalable Node.js backend",
+  "description": "G+PRO Fitness Platform \u2014 horizontally scalable Node.js backend",
   "type": "module",
   "scripts": {
     "start:core": "node core-service.js",
     "start:gateway": "node gateway-service.js",
-    "start": "npx concurrently \"npm run start:core\" \"npm run start:gateway\"",
+    "start": "npx concurrently \"npm run start:core\" \"npm run start:gateway\" \"npm run start:consumer\"",
     "dev:core": "node --watch core-service.js",
-    "dev:gateway": "node --watch gateway-service.js"
+    "dev:gateway": "node --watch gateway-service.js",
+    "test": "node --test test/*.test.js",
+    "start:consumer": "node consumer-service.js",
+    "dev:consumer": "node --watch consumer-service.js",
+    "crash-test": "node scripts/crash-test.js",
+    "write-benchmark": "node scripts/write-benchmark.js",
+    "socket-load": "node ../load/socket-load.js"
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
@@ -20,11 +26,13 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.9.3",
     "nodemailer": "^6.9.16",
+    "prom-client": "^15.1.3",
     "socket.io": "^4.8.1",
     "uuid": "^11.0.3"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "concurrently": "^9.1.2",
+    "socket.io-client": "^4.8.4"
   },
   "engines": {
     "node": ">=18.0.0"

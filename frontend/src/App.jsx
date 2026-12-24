@@ -100,8 +100,10 @@ export default function App() {
   useEffect(() => {
     if (!authed || !user) return;
 
-    initSocket();
-    loadRoutine();
+    if (user.role !== 'guest') {
+      initSocket();
+      loadRoutine();
+    }
 
     if (user.role === 'coach') {
       loadClients();
@@ -125,6 +127,7 @@ export default function App() {
   };
 
   const handleToggleItem = async (itemId) => {
+    if (user?.role === 'guest') return; // read-only demo
     const items = routine.items.map((item) => {
       if (item.id !== itemId) return item;
       const completed = !item.completed;

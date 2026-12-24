@@ -69,10 +69,43 @@ const dailyRoutineSchema = new Schema(
 dailyRoutineSchema.index({ userId: 1, date: 1 }, { unique: true });
 dailyRoutineSchema.index({ userId: 1, updatedAt: -1 });
 
-/* ─── Client Metrics (Coach logging) ───────────────────────────── */
-const clientMetricSchema = new Schema(
+/* ─── Coach–Client Assignment (Phase 2) ──────────────────────────
+ * A coach may only see/act on clients with an ACTIVE assignment.
+ * Unique pair prevents duplicate invites; re-inviting after 'ended'
+ * reactivates the same document instead of creating a second row. */
+const coachClientSchema = new Schema(
   {
     coachId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    clientId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    status: {
+      type: String,
+      enum: ['invited', 'active', 'ended'],
+      default: 'invited',
+      index: true,
+    },
+    invitedAt: { type: Date, default: Date.now },
+    respondedAt: { type: Date },
+    endedAt: { type: Date },
+  },
+  { timestamps: true }
+);
+
+coachClientSchema.index({ coachId: 1, clientId: 1 }, { unique: true });
+coachClientSchema.index({ clientId: 1, status: 1 });
+
+/* ─── Client Metrics (coach-verified logs, Phase 2) ──────────────
+ * User-submitted logs start 'pending'; coach-entered logs for an
+ * assigned client start 'verified' (the coach is the verifier).
+ * Charts aggregate verified logs only. Legacy rows without a status
+ * are treated as verified by queries (see core-service) so existing
+ * history does not vanish from charts. */
+const clientMetricSchema = new Schema(
+  {
+    // Idempotency key from the Redis Streams event (Phase 3). Unique+sparse:
+    // at-least-once redelivery upserts on eventId and cannot duplicate a log,
+    // while pre-Phase-3 rows without an eventId remain valid.
+    eventId: { type: String, unique: true, sparse: true },
+    coachId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
     clientId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     metricType: {
       type: String,
@@ -81,6 +114,16 @@ const clientMetricSchema = new Schema(
     },
     value: { type: Schema.Types.Mixed },
     notes: { type: String, default: '' },
+    status: {
+      type: String,
+      enum: ['pending', 'verified', 'rejected'],
+      default: 'pending',
+      index: true,
+    },
+    submittedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    verifiedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    verifiedAt: { type: Date },
+    rejectionReason: { type: String, default: '' },
     loggedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }
@@ -88,6 +131,7 @@ const clientMetricSchema = new Schema(
 
 clientMetricSchema.index({ coachId: 1, clientId: 1, loggedAt: -1 });
 clientMetricSchema.index({ clientId: 1, metricType: 1, loggedAt: -1 });
+clientMetricSchema.index({ clientId: 1, status: 1, loggedAt: -1 });
 
 /* ─── Scheduled Event Alarms ─────────────────────────────────────── */
 const scheduledEventSchema = new Schema(
@@ -125,6 +169,7 @@ writeBufferSchema.index({ userId: 1, flushedAt: -1 });
 writeBufferSchema.index({ collection: 1, flushedAt: -1 });
 
 export const User = mongoose.model('User', userSchema);
+export const CoachClient = mongoose.model('CoachClient', coachClientSchema);
 export const DailyRoutine = mongoose.model('DailyRoutine', dailyRoutineSchema);
 export const ClientMetric = mongoose.model('ClientMetric', clientMetricSchema);
 export const ScheduledEvent = mongoose.model('ScheduledEvent', scheduledEventSchema);

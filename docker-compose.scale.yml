@@ -1,0 +1,11 @@
+# Gateway horizontal-scaling override: removes the fixed host port so
+# multiple gateway replicas can run; load generators reach gateway:4001
+# over the compose network (Docker DNS round-robins replicas). Frontend
+# host access to gateway via localhost:4001 is unavailable in this mode.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.scale.yml -f docker-compose.load.yml up --build -d --scale gateway=3
+#   docker compose -f docker-compose.yml -f docker-compose.scale.yml -f docker-compose.load.yml --profile load up --build --scale loadgen=4 loadgen
+services:
+  gateway:
+    ports: !reset []
+# Requires Docker Compose v2.24+ for the !reset merge tag.

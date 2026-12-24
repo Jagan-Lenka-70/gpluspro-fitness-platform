@@ -52,6 +52,35 @@ export const api = {
   sendNotification: (data) =>
     request('/api/coach/notify', { method: 'POST', body: JSON.stringify(data) }),
 
+  // Phase 2: assignment + coach-verified logs
+  inviteClient: (identifier) =>
+    request('/api/coach/invite', { method: 'POST', body: JSON.stringify({ identifier }) }),
+
+  getCoachInvites: () => request('/api/user/coach-invites'),
+
+  respondToInvite: (assignmentId, accept) =>
+    request(`/api/user/coach-invites/${assignmentId}/respond`, {
+      method: 'POST', body: JSON.stringify({ accept }),
+    }),
+
+  getMyCoach: () => request('/api/user/coach'),
+
+  submitMetric: (data) =>
+    request('/api/user/metrics', { method: 'POST', body: JSON.stringify(data) }),
+
+  getMyMetrics: (includePending = false) =>
+    request(`/api/user/metrics${includePending ? '?includePending=true' : ''}`),
+
+  getReviewQueue: () => request('/api/coach/review-queue'),
+
+  verifyMetric: (metricId) =>
+    request(`/api/coach/metrics/${metricId}/verify`, { method: 'POST' }),
+
+  rejectMetric: (metricId, reason) =>
+    request(`/api/coach/metrics/${metricId}/reject`, {
+      method: 'POST', body: JSON.stringify({ reason }),
+    }),
+
   updateClientMacros: (clientId, macroTargets) =>
     request(`/api/coach/client/${clientId}/macros`, {
       method: 'PATCH',
