@@ -11,7 +11,7 @@ services:
     # Localhost-only so host scripts (crash test, benchmark) can connect;
     # not exposed beyond this machine.
     ports:
-      - "127.0.0.1:27018:27017"
+      - "127.0.0.1:27017:27017"  # change host port locally if local MongoDB uses 27017
     volumes:
       - mongo-data:/data/db
     healthcheck:
